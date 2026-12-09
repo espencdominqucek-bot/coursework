@@ -102,8 +102,6 @@ async function restoreRecord(id, snapshotIndex = null) {
   try {
     const record = await getDocument(id);
     if (!record?.source) throw new Error('The saved DOCX is missing from this browser.');
-
-    // The uploader is hidden while a document is open. Reset to the upload view first.
     let fileInput = document.querySelector('input[type="file"][accept=".docx"]');
     if (!fileInput) {
       const newButton = [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'New');
@@ -122,7 +120,6 @@ async function restoreRecord(id, snapshotIndex = null) {
     fileInput.dispatchEvent(new Event('change', { bubbles: true }));
 
     const editor = await waitFor('.rich-editor');
-    // Let Mammoth finish loading and React mount the editor before applying a saved version.
     await new Promise(resolve => setTimeout(resolve, 50));
     const latest = await getDocument(id);
     const index = snapshotIndex ?? Math.max(0, (latest.snapshots?.length || 1) - 1);
@@ -145,7 +142,7 @@ function addStyles() {
     #document-history-launcher{position:fixed;right:20px;bottom:20px;z-index:10000;border:0;border-radius:999px;padding:12px 18px;background:#6457d9;color:#fff;font:700 13px 'DM Sans',sans-serif;box-shadow:0 6px 24px #30256a33;cursor:pointer}
     #document-history-panel{position:fixed;right:20px;bottom:76px;z-index:10000;width:min(380px,calc(100vw - 32px));max-height:min(70vh,620px);overflow:auto;padding:16px;border:1px solid #e6e6ef;border-radius:14px;background:#fff;box-shadow:0 14px 48px #20233a33;color:#20233a;font:13px 'DM Sans',sans-serif}
     #document-history-panel[hidden],#document-history-status[hidden]{display:none}
-    .dh-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.dh-head strong{font-size:15px}.dh-close,.dh-action{border:0;border-radius:7px;padding:7px 10px;background:#f1f0fb;color:#5146b9;font-weight:700;cursor:pointer}.dh-doc{padding:11px 0;border-top:1px solid #eeeef4}.dh-doc-title{font-weight:700;overflow-wrap:anywhere}.dh-meta{margin:4px 0 8px;color:#777b91;font-size:11px}.dh-actions{display:flex;gap:7px;flex-wrap:wrap}.dh-versions{display:grid;gap:5px;margin-top:8px}.dh-version{display:flex;justify-content:space-between;gap:8px;text-align:left;border:1px solid #eeeef4;border-radius:7px;padding:7px;background:#fff;color:#36384c;cursor:pointer}.dh-empty{color:#777b91;padding:14px 0}.dh-delete{background:#fff0f0;color:#a33}
+    .dh-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}.dh-head strong{font-size:15px}.dh-close,.dh-action{border:0;border-radius:7px;padding:7px 10px;background:#f1f0fb;color:#5146b9;font-weight:700;cursor:pointer}.dh-doc{padding:11px 0;border-top:1px solid #eeeef4}.dh-doc-title{font-weight:700;overflow-wrap:anywhere}.dh-meta{margin:4px 0 8px;color:#777b91;font-size:11px}.dh-actions{display:flex;gap:7px;flex-wrap:wrap}.dh-versions{display:grid;gap:5px;margin-top:8px}.dh-version{display:flex;justify-content:space-between;gap:8px;text-align:left;border:1px solid #eeeef4;border-radius:7px;padding:7px;background:#fff;color:#36384c;cursor:pointer}.dh-version-label{overflow-wrap:anywhere}.dh-empty{color:#777b91;padding:14px 0}.dh-delete{background:#fff0f0;color:#a33}
     #document-history-status{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:10001;padding:10px 14px;border-radius:8px;background:#252741;color:#fff;font:12px 'DM Sans',sans-serif;box-shadow:0 4px 20px #0002}
     @media(max-width:520px){#document-history-launcher{right:12px;bottom:12px}#document-history-panel{right:12px;bottom:66px}}
   `;
@@ -182,7 +179,8 @@ async function renderHistory() {
       title.textContent = record.fileName || 'Untitled.docx';
       const meta = document.createElement('div');
       meta.className = 'dh-meta';
-      meta.textContent = `${record.snapshots?.filter(snapshot => snapshot.html).length || 0} saved versions · Updated ${record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'just now'}`;
+      const snapshots = (record.snapshots || []).map((snapshot, originalIndex) => ({ snapshot, originalIndex })).filter(({ snapshot }) => snapshot.html);
+      meta.textContent = `${snapshots.length} saved versions · Updated ${record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'just now'}`;
       const actions = document.createElement('div');
       actions.className = 'dh-actions';
       actions.append(
@@ -197,11 +195,14 @@ async function renderHistory() {
       );
       const versions = document.createElement('div');
       versions.className = 'dh-versions';
-      (record.snapshots || []).filter(snapshot => snapshot.html).forEach((snapshot, index) => {
-        const version = makeButton(`Version ${index + 1}`, 'dh-version', () => restoreRecord(record.id, index));
+      snapshots.forEach(({ snapshot, originalIndex }, displayIndex) => {
+        const version = makeButton('', 'dh-version', () => restoreRecord(record.id, originalIndex));
+        const label = document.createElement('span');
+        label.className = 'dh-version-label';
+        label.textContent = `${record.fileName || 'Untitled.docx'} — Version ${displayIndex + 1}`;
         const date = document.createElement('small');
         date.textContent = snapshot.savedAt ? new Date(snapshot.savedAt).toLocaleString() : '';
-        version.append(date);
+        version.append(label, date);
         versions.append(version);
       });
       item.append(title, meta, actions, versions);
@@ -255,8 +256,6 @@ async function saveUploadedFile(file, id) {
   };
   await putDocument(record);
   renderHistory();
-
-  // Wait for Mammoth and the React upload handler to finish before saving the original version.
   const editor = await waitFor('.rich-editor');
   if (!record.snapshots.length) {
     record.snapshots = [{ html: editor.innerHTML, savedAt: new Date().toISOString() }];
@@ -280,8 +279,6 @@ async function initialize() {
     saveUploadedFile(file, id).catch(() => flash('Could not save this DOCX locally. Check available browser storage.'));
   }, true);
 
-  // The app's drag-and-drop handler currently calls event.prevent(event); intercept the drop
-  // before that handler and route the file through the normal upload input instead.
   document.addEventListener('drop', event => {
     const card = event.target instanceof Element ? event.target.closest('.upload-card') : null;
     const file = event.dataTransfer?.files?.[0];

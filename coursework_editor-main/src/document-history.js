@@ -2,10 +2,12 @@ const DB_NAME = 'coursework-editor-history';
 const DB_VERSION = 1;
 const STORE_NAME = 'documents';
 const ACTIVE_KEY = 'coursework-editor-active-document';
+const MAX_FILE_SIZE = 20 * 1024 * 1024;
 const MAX_SNAPSHOTS = 40;
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
+    if (!('indexedDB' in window)) return reject(new Error('IndexedDB is unavailable.'));
     const request = indexedDB.open(DB_NAME, DB_VERSION);
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(STORE_NAME)) {
@@ -13,7 +15,7 @@ function openDatabase() {
       }
     };
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onerror = () => reject(request.error || new Error('Could not open browser storage.'));
   });
 }
 
@@ -22,22 +24,27 @@ async function storeRequest(mode, action) {
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, mode);
     const request = action(transaction.objectStore(STORE_NAME));
-    request.onsuccess = () => resolve(request.result);
+    let result;
+    request.onsuccess = () => { result = request.result; };
     request.onerror = () => reject(request.error);
-    transaction.oncomplete = () => db.close();
+    transaction.oncomplete = () => { db.close(); resolve(result); };
     transaction.onerror = () => { db.close(); reject(transaction.error); };
+    transaction.onabort = () => { db.close(); reject(transaction.error || new Error('Storage operation was cancelled.')); };
   });
 }
 
 const getAllDocuments = () => storeRequest('readonly', store => store.getAll());
 const getDocument = id => storeRequest('readonly', store => store.get(id));
-const putDocument = documentRecord => storeRequest('readwrite', store => store.put(documentRecord));
+const putDocument = record => storeRequest('readwrite', store => store.put(record));
 const deleteDocument = id => storeRequest('readwrite', store => store.delete(id));
 
-let activeDocumentId = localStorage.getItem(ACTIVE_KEY);
+let activeDocumentId = null;
 let restoreDocumentId = null;
 let saveTimer;
 let uiRoot;
+let skipSnapshotUntil = 0;
+
+try { activeDocumentId = localStorage.getItem(ACTIVE_KEY); } catch { /* Storage can be disabled by browser settings. */ }
 
 function flash(message) {
   const status = document.querySelector('#document-history-status');
@@ -45,7 +52,13 @@ function flash(message) {
   status.textContent = message;
   status.hidden = false;
   clearTimeout(flash.timer);
-  flash.timer = setTimeout(() => { status.hidden = true; }, 3500);
+  flash.timer = setTimeout(() => { status.hidden = true; }, 4500);
+}
+
+function activeKeySet(id) {
+  activeDocumentId = id;
+  try { if (id) localStorage.setItem(ACTIVE_KEY, id); else localStorage.removeItem(ACTIVE_KEY); }
+  catch { flash('Browser local storage is disabled; reload restoration may not work.'); }
 }
 
 async function persistSnapshot(html) {
@@ -68,16 +81,17 @@ async function persistSnapshot(html) {
 }
 
 function dispatchEditorInput(editor) {
-  editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText' }));
+  skipSnapshotUntil = Date.now() + 1200;
+  editor.dispatchEvent(new Event('input', { bubbles: true }));
 }
 
-function waitForEditor(timeout = 10000) {
+function waitFor(selector, timeout = 12000) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const check = () => {
-      const editor = document.querySelector('.rich-editor');
-      if (editor) return resolve(editor);
-      if (Date.now() - started > timeout) return reject(new Error('The editor did not open.'));
+      const element = document.querySelector(selector);
+      if (element) return resolve(element);
+      if (Date.now() - started > timeout) return reject(new Error(`Could not find ${selector}.`));
       setTimeout(check, 100);
     };
     check();
@@ -87,23 +101,33 @@ function waitForEditor(timeout = 10000) {
 async function restoreRecord(id, snapshotIndex = null) {
   try {
     const record = await getDocument(id);
-    if (!record?.source) throw new Error('The original DOCX is no longer available.');
-    const fileInput = document.querySelector('input[type="file"][accept=".docx"]');
-    if (!fileInput) throw new Error('The DOCX upload control is not available.');
+    if (!record?.source) throw new Error('The saved DOCX is missing from this browser.');
+
+    // The uploader is hidden while a document is open. Reset to the upload view first.
+    let fileInput = document.querySelector('input[type="file"][accept=".docx"]');
+    if (!fileInput) {
+      const newButton = [...document.querySelectorAll('button')].find(button => button.textContent.trim() === 'New');
+      if (!newButton) throw new Error('Could not return to the upload screen.');
+      newButton.click();
+      fileInput = await waitFor('input[type="file"][accept=".docx"]');
+    }
 
     restoreDocumentId = id;
-    activeDocumentId = id;
-    localStorage.setItem(ACTIVE_KEY, id);
+    activeKeySet(id);
     const transfer = new DataTransfer();
-    transfer.items.add(new File([record.source], record.fileName, { type: record.source.type || 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' }));
+    transfer.items.add(new File([record.source], record.fileName, {
+      type: record.source.type || 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    }));
     fileInput.files = transfer.files;
     fileInput.dispatchEvent(new Event('change', { bubbles: true }));
 
-    const editor = await waitForEditor();
+    const editor = await waitFor('.rich-editor');
+    // Let Mammoth finish loading and React mount the editor before applying a saved version.
+    await new Promise(resolve => setTimeout(resolve, 50));
     const latest = await getDocument(id);
     const index = snapshotIndex ?? Math.max(0, (latest.snapshots?.length || 1) - 1);
     const snapshot = latest.snapshots?.[index];
-    if (snapshot?.html != null) {
+    if (snapshot?.html != null && snapshot.html !== '') {
       editor.innerHTML = snapshot.html;
       dispatchEditorInput(editor);
     }
@@ -142,11 +166,11 @@ async function renderHistory() {
   const list = uiRoot.querySelector('.dh-list');
   list.replaceChildren();
   try {
-    const records = (await getAllDocuments()).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    const records = (await getAllDocuments()).sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
     if (!records.length) {
       const empty = document.createElement('div');
       empty.className = 'dh-empty';
-      empty.textContent = 'Uploaded DOCX files and their edit versions will appear here. They are stored only in this browser.';
+      empty.textContent = 'Uploaded DOCX files and saved versions appear here. They are stored only in this browser.';
       list.append(empty);
       return;
     }
@@ -158,26 +182,25 @@ async function renderHistory() {
       title.textContent = record.fileName || 'Untitled.docx';
       const meta = document.createElement('div');
       meta.className = 'dh-meta';
-      meta.textContent = `${record.snapshots?.length || 0} saved versions · Updated ${new Date(record.updatedAt).toLocaleString()}`;
+      meta.textContent = `${record.snapshots?.filter(snapshot => snapshot.html).length || 0} saved versions · Updated ${record.updatedAt ? new Date(record.updatedAt).toLocaleString() : 'just now'}`;
       const actions = document.createElement('div');
       actions.className = 'dh-actions';
       actions.append(
         makeButton('Open latest', 'dh-action', () => restoreRecord(record.id)),
         makeButton('Delete', 'dh-action dh-delete', async () => {
-          await deleteDocument(record.id);
-          if (activeDocumentId === record.id) {
-            activeDocumentId = null;
-            localStorage.removeItem(ACTIVE_KEY);
-          }
-          renderHistory();
+          try {
+            await deleteDocument(record.id);
+            if (activeDocumentId === record.id) activeKeySet(null);
+            renderHistory();
+          } catch { flash('Could not delete this document from browser storage.'); }
         }),
       );
       const versions = document.createElement('div');
       versions.className = 'dh-versions';
-      (record.snapshots || []).forEach((snapshot, index) => {
+      (record.snapshots || []).filter(snapshot => snapshot.html).forEach((snapshot, index) => {
         const version = makeButton(`Version ${index + 1}`, 'dh-version', () => restoreRecord(record.id, index));
         const date = document.createElement('small');
-        date.textContent = new Date(snapshot.savedAt).toLocaleString();
+        date.textContent = snapshot.savedAt ? new Date(snapshot.savedAt).toLocaleString() : '';
         version.append(date);
         versions.append(version);
       });
@@ -187,7 +210,7 @@ async function renderHistory() {
   } catch {
     const error = document.createElement('div');
     error.className = 'dh-empty';
-    error.textContent = 'Browser storage is unavailable. Use a supported browser with site storage enabled.';
+    error.textContent = 'Browser storage is unavailable. Enable site storage in your browser and reload.';
     list.append(error);
   }
 }
@@ -217,6 +240,32 @@ function createHistoryUI() {
   uiRoot = panel;
 }
 
+function acceptedDocx(file) {
+  return file && file.name.toLowerCase().endsWith('.docx') && file.size <= MAX_FILE_SIZE;
+}
+
+async function saveUploadedFile(file, id) {
+  const previous = restoreDocumentId ? await getDocument(id) : null;
+  const record = {
+    id,
+    fileName: previous?.fileName || file.name,
+    source: previous?.source || file,
+    snapshots: previous?.snapshots?.length ? previous.snapshots : [],
+    updatedAt: new Date().toISOString(),
+  };
+  await putDocument(record);
+  renderHistory();
+
+  // Wait for Mammoth and the React upload handler to finish before saving the original version.
+  const editor = await waitFor('.rich-editor');
+  if (!record.snapshots.length) {
+    record.snapshots = [{ html: editor.innerHTML, savedAt: new Date().toISOString() }];
+    record.updatedAt = new Date().toISOString();
+    await putDocument(record);
+    renderHistory();
+  }
+}
+
 async function initialize() {
   addStyles();
   createHistoryUI();
@@ -224,40 +273,38 @@ async function initialize() {
 
   document.addEventListener('change', event => {
     const input = event.target;
-    if (!(input instanceof HTMLInputElement) || input.type !== 'file' || !input.files?.[0]) return;
+    if (!(input instanceof HTMLInputElement) || input.type !== 'file' || !acceptedDocx(input.files?.[0])) return;
     const file = input.files[0];
-    if (!file.name.toLowerCase().endsWith('.docx') || file.size > 20 * 1024 * 1024) return;
     const id = restoreDocumentId || crypto.randomUUID();
-    const existing = restoreDocumentId ? getDocument(id) : Promise.resolve(null);
-    activeDocumentId = id;
-    localStorage.setItem(ACTIVE_KEY, id);
-    existing.then(record => putDocument({
-      id,
-      fileName: record?.fileName || file.name,
-      source: record?.source || file,
-      snapshots: record?.snapshots?.length ? record.snapshots : [{ html: '', savedAt: new Date().toISOString() }],
-      updatedAt: new Date().toISOString(),
-    })).then(renderHistory).catch(() => flash('Could not save this DOCX in browser storage.'));
-    setTimeout(async () => {
-      try {
-        const editor = await waitForEditor();
-        const record = await getDocument(id);
-        if (record && !record.snapshots?.some(snapshot => snapshot.html)) {
-          record.snapshots = [{ html: editor.innerHTML, savedAt: new Date().toISOString() }];
-          await putDocument(record);
-          renderHistory();
-        }
-      } catch { /* The upload flow displays its own error if the DOCX cannot be opened. */ }
-    }, 250);
+    activeKeySet(id);
+    saveUploadedFile(file, id).catch(() => flash('Could not save this DOCX locally. Check available browser storage.'));
+  }, true);
+
+  // The app's drag-and-drop handler currently calls event.prevent(event); intercept the drop
+  // before that handler and route the file through the normal upload input instead.
+  document.addEventListener('drop', event => {
+    const card = event.target instanceof Element ? event.target.closest('.upload-card') : null;
+    const file = event.dataTransfer?.files?.[0];
+    if (!card || !acceptedDocx(file)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const input = card.querySelector('input[type="file"]');
+    if (!input) return;
+    const transfer = new DataTransfer();
+    transfer.items.add(file);
+    input.files = transfer.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
   }, true);
 
   document.addEventListener('input', event => {
-    if (!event.target?.matches?.('.rich-editor')) return;
+    if (Date.now() < skipSnapshotUntil || !event.target?.matches?.('.rich-editor')) return;
     clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => persistSnapshot(event.target.innerHTML), 500);
+    const editor = event.target;
+    saveTimer = setTimeout(() => persistSnapshot(editor.innerHTML), 500);
   });
 
-  const activeId = localStorage.getItem(ACTIVE_KEY);
+  let activeId = null;
+  try { activeId = localStorage.getItem(ACTIVE_KEY); } catch { /* Ignore disabled local storage. */ }
   if (activeId) setTimeout(() => restoreRecord(activeId), 0);
 }
 

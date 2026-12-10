@@ -1,12 +1,12 @@
 const DB_NAME = 'coursework-editor-history';
 const STORE_NAME = 'documents';
-let refreshQueued = false;
+let updating = false;
 
 function openDatabase() {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(DB_NAME, 1);
     request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    request.onerror = () => reject(request.error || new Error('Could not open document history.'));
   });
 }
 
@@ -18,81 +18,84 @@ async function getDocuments() {
     request.onsuccess = () => resolve(request.result.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '')));
     request.onerror = () => reject(request.error);
     transaction.oncomplete = () => db.close();
+    transaction.onerror = () => { db.close(); reject(transaction.error); };
   });
 }
 
-async function renameDocument(id, fileName) {
+async function updateDocumentName(id, fileName) {
   const db = await openDatabase();
   return new Promise((resolve, reject) => {
     const transaction = db.transaction(STORE_NAME, 'readwrite');
     const store = transaction.objectStore(STORE_NAME);
     const request = store.get(id);
     request.onsuccess = () => {
-      if (!request.result) return reject(new Error('Document not found in browser storage.'));
-      request.result.fileName = fileName;
-      request.result.updatedAt = new Date().toISOString();
-      store.put(request.result);
+      const record = request.result;
+      if (!record) {
+        transaction.abort();
+        reject(new Error('Document not found.'));
+        return;
+      }
+      record.fileName = fileName;
+      record.updatedAt = new Date().toISOString();
+      store.put(record);
     };
     request.onerror = () => reject(request.error);
     transaction.oncomplete = () => { db.close(); resolve(); };
     transaction.onerror = () => { db.close(); reject(transaction.error); };
+    transaction.onabort = () => { db.close(); reject(transaction.error || new Error('Rename was cancelled.')); };
   });
 }
 
-function refreshHistory() {
-  const launcher = document.querySelector('#document-history-launcher');
-  const panel = document.querySelector('#document-history-panel');
-  if (!launcher || !panel) return;
-  const wasOpen = !panel.hidden;
-  if (wasOpen) launcher.click();
-  launcher.click();
-  if (!wasOpen) launcher.click();
-}
-
-async function addRenameControls() {
-  if (refreshQueued) return;
-  refreshQueued = true;
+async function addRenameButtons() {
+  if (updating) return;
+  updating = true;
   try {
     const records = await getDocuments();
     const rows = [...document.querySelectorAll('#document-history-panel .dh-doc')];
     rows.forEach((row, index) => {
+      if (row.querySelector('.dh-rename')) return;
       const record = records[index];
-      if (!record || row.querySelector('.dh-rename')) return;
       const actions = row.querySelector('.dh-actions');
-      if (!actions) return;
+      if (!record || !actions) return;
 
-      const rename = document.createElement('button');
-      rename.type = 'button';
-      rename.className = 'dh-action dh-rename';
-      rename.textContent = 'Rename';
-      rename.addEventListener('click', async () => {
-        const current = record.fileName || 'Untitled.docx';
-        const entered = window.prompt('New DOCX file name:', current);
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'dh-action dh-rename';
+      button.textContent = 'Rename file';
+      button.addEventListener('click', async () => {
+        const entered = window.prompt('Enter a new name for this DOCX file:', record.fileName || 'Untitled.docx');
         if (entered === null) return;
-        let nextName = entered.trim();
-        if (!nextName) {
-          window.alert('Please enter a file name.');
+        let fileName = entered.trim();
+        if (!fileName) {
+          window.alert('File name cannot be empty.');
           return;
         }
-        if (!nextName.toLowerCase().endsWith('.docx')) nextName += '.docx';
+        fileName = fileName.replace(/\\/g, '-').replace(/[/:*?"<>|]/g, '-');
+        if (!fileName.toLowerCase().endsWith('.docx')) fileName += '.docx';
         try {
-          await renameDocument(record.id, nextName);
-          refreshHistory();
+          await updateDocumentName(record.id, fileName);
+          const launcher = document.querySelector('#document-history-launcher');
+          const panel = document.querySelector('#document-history-panel');
+          if (launcher && panel && !panel.hidden) {
+            launcher.click();
+            launcher.click();
+          }
         } catch {
-          window.alert('Could not rename this file in browser storage.');
+          window.alert('Could not rename this file. Please try again.');
         }
       });
-      actions.prepend(rename);
+      actions.prepend(button);
+
       const deleteButton = actions.querySelector('.dh-delete');
       if (deleteButton) deleteButton.textContent = 'Delete this file';
     });
   } catch {
-    // The main history panel displays the storage error if IndexedDB is unavailable.
+    // Leave the history panel usable if browser storage is unavailable.
   } finally {
-    refreshQueued = false;
+    updating = false;
   }
 }
 
-const observer = new MutationObserver(() => addRenameControls());
+const observer = new MutationObserver(() => addRenameButtons());
 observer.observe(document.body, { childList: true, subtree: true });
-addRenameControls();
+addRenameButtons();
